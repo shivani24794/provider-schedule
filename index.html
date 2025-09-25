@@ -1,0 +1,623 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Kaplan Schedule</title>
+<style>
+
+        body { font-family: Arial, sans-serif; margin: 20px; display: flex; flex-direction: column; gap: 20px; }
+
+        .container { display: flex; gap: 30px; }
+
+        table { border-collapse: collapse; }
+
+        th, td { border: 1px solid #ccc; padding: 12px; text-align: left; }
+
+        th { background-color: #f2f2f2; }
+
+        #scheduleTable { width: 60%; }
+
+        #summaryTable { width: 20%; }
+
+        select, input[type="checkbox"], button { margin: 5px; padding: 5px; }
+
+        .checkbox-group { display: flex; flex-direction: column; gap: 5px; }
+
+        #downloadButton, .add-booking { padding: 8px; background-color: #4CAF50; color: white; border: none; cursor: pointer; }
+
+        #downloadButton:hover, .add-booking:hover { background-color: #45a049; }
+
+        #downloadFormat { margin: 5px; padding: 5px; }
+</style>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+</head>
+<body>
+<div>
+<h1>Steven Kaplan 110 E 60th Street Urology Schedule (9:00 AM - 5:00 PM)</h1>
+<select id="downloadFormat">
+<option value="excel">Excel</option>
+<option value="json">JSON</option>
+<option value="pdf">PDF</option>
+</select>
+<button id="downloadButton" onclick="downloadSchedule()">Download Schedule</button>
+<div class="container">
+<table id="scheduleTable">
+<thead>
+<tr>
+<th>Time</th>
+<th>Visit Type</th>
+<th>Patient(s)</th>
+<th>Options</th>
+</tr>
+</thead>
+<tbody id="scheduleBody"></tbody>
+</table>
+<table id="summaryTable">
+<thead>
+<tr>
+<th>Visit Type</th>
+<th>Patient Count</th>
+</tr>
+</thead>
+<tbody id="summaryBody">
+<tr><td>FUP</td><td id="fupCount">0</td></tr>
+<tr><td>POP</td><td id="popCount">0</td></tr>
+<tr><td>NP</td><td id="npCount">0</td></tr>
+<tr><td>Proc</td><td id="procCount">0</td></tr>
+<tr><td><strong>Total</strong></td><td id="totalCount">0</td></tr>
+</tbody>
+</table>
+</div>
+</div>
+<script>
+
+        const timeSlots = Array.from({ length: 32 }, (_, i) => {
+
+            const hour = Math.floor(i / 4) + 9;
+
+            const minute = (i % 4) * 15;
+
+            return `${hour.toString().padStart(2, '0')}:${minute.toString().padStart(2, '0')}`;
+
+        });
+
+        const schedule = {};
+
+        let patientCounter = 1;
+
+        function initializeSchedule() {
+
+            timeSlots.forEach(time => {
+
+                schedule[time] = { 
+
+                    types: ['Open'], 
+
+                    patients: [], 
+
+                    duration: 15, 
+
+                    maxDoubleBookings: 0, 
+
+                    maxOverBookings: 0, 
+
+                    releaseNP: false 
+
+                };
+
+            });
+
+            updateSchedule();
+
+        }
+
+        function getNextSlot(time) {
+
+            const index = timeSlots.indexOf(time);
+
+            return index + 1 < timeSlots.length ? timeSlots[index + 1] : null;
+
+        }
+
+        function updateSchedule() {
+
+            patientCounter = 1;
+
+            const patientAssignments = {};
+
+            // Collect current settings and bookings from DOM
+
+            const slotSettings = {};
+
+            timeSlots.forEach(time => {
+
+                slotSettings[time] = {
+
+                    maxDoubleBookings: parseInt(document.getElementById(`maxDoubleBookings-${time}`)?.value) || schedule[time].maxDoubleBookings || 0,
+
+                    maxOverBookings: parseInt(document.getElementById(`maxOverBookings-${time}`)?.value) || schedule[time].maxOverBookings || 0,
+
+                    releaseNP: document.getElementById(`releaseNP-${time}`)?.checked || schedule[time].releaseNP || false,
+
+                    bookings: []
+
+                };
+
+                let index = 0;
+
+                while (true) {
+
+                    const select = document.getElementById(`select-${time}-${index}`);
+
+                    if (!select) break;
+
+                    slotSettings[time].bookings.push(select.value);
+
+                    index++;
+
+                }
+
+            });
+
+            // Reset all slots to Open, preserving settings
+
+            timeSlots.forEach(time => {
+
+                schedule[time] = {
+
+                    types: ['Open'],
+
+                    patients: [],
+
+                    duration: 15,
+
+                    maxDoubleBookings: slotSettings[time].maxDoubleBookings,
+
+                    maxOverBookings: slotSettings[time].maxOverBookings,
+
+                    releaseNP: slotSettings[time].releaseNP
+
+                };
+
+            });
+
+            // First pass: Process primary slots
+
+            timeSlots.forEach(time => {
+
+                if (schedule[time].types[0].includes('(cont)')) return; // Skip if already continuation
+
+                const bookings = slotSettings[time].bookings;
+
+                let filteredBookings = bookings.filter(b => b !== 'Open');
+
+                const maxBookings = 1 + schedule[time].maxDoubleBookings + schedule[time].maxOverBookings;
+
+                if (filteredBookings.length > maxBookings) {
+
+                    filteredBookings = filteredBookings.slice(0, maxBookings);
+
+                }
+
+                schedule[time].types = filteredBookings.length > 0 ? filteredBookings : ['Open'];
+
+                schedule[time].patients = [];
+
+                let i = 0;
+
+                while (i < schedule[time].types.length) {
+
+                    let type = schedule[time].types[i];
+
+                    const indexForLabel = i;
+
+                    const patientLabel = indexForLabel > schedule[time].maxDoubleBookings ? `Patient ${patientCounter} (overbook)` : `Patient ${patientCounter}`;
+
+                    if (type === 'NP Late-Releasing' && schedule[time].releaseNP) {
+
+                        schedule[time].types[i] = 'FUP';
+
+                        type = 'FUP';
+
+                    }
+
+                    const requiresCont = (type === 'NP' || type === 'NP Late-Releasing' || type === 'Proc');
+
+                    if (requiresCont) {
+
+                        const next = getNextSlot(time);
+
+                        if (next && schedule[next].types[0] === 'Open') {
+
+                            schedule[time].patients.push(patientLabel);
+
+                            schedule[next] = {
+
+                                ...schedule[next],
+
+                                types: [`${type} (cont)`],
+
+                                patients: [patientLabel]
+
+                            };
+
+                            patientAssignments[patientLabel] = type === 'Proc' ? 'Proc' : 'NP';
+
+                            patientCounter++;
+
+                        } else {
+
+                            schedule[time].types.splice(i, 1);
+
+                            i--;
+
+                        }
+
+                    } else if (type === 'FUP' || type === 'POP') {
+
+                        schedule[time].patients.push(patientLabel);
+
+                        patientAssignments[patientLabel] = type;
+
+                        patientCounter++;
+
+                    }
+
+                    i++;
+
+                }
+
+            });
+
+            // Second pass: Process additional bookings on continuation slots
+
+            timeSlots.forEach(time => {
+
+                if (!schedule[time].types[0].includes('(cont)')) return;
+
+                const bookings = slotSettings[time].bookings;
+
+                let filteredBookings = bookings.filter(b => b !== 'Open');
+
+                const maxAdditional = schedule[time].maxDoubleBookings + schedule[time].maxOverBookings;
+
+                if (filteredBookings.length > maxAdditional) {
+
+                    filteredBookings = filteredBookings.slice(0, maxAdditional);
+
+                }
+
+                schedule[time].types = [schedule[time].types[0], ...filteredBookings];
+
+                // patients already has the cont patient
+
+                let i = 0;
+
+                while (i < filteredBookings.length) {
+
+                    let type = filteredBookings[i];
+
+                    const indexForLabel = i;
+
+                    const patientLabel = indexForLabel > schedule[time].maxDoubleBookings ? `Patient ${patientCounter} (overbook)` : `Patient ${patientCounter}`;
+
+                    if (type === 'NP Late-Releasing' && schedule[time].releaseNP) {
+
+                        filteredBookings[i] = 'FUP';
+
+                        schedule[time].types[i + 1] = 'FUP';
+
+                        type = 'FUP';
+
+                    }
+
+                    const requiresCont = (type === 'NP' || type === 'NP Late-Releasing' || type === 'Proc');
+
+                    if (requiresCont) {
+
+                        const next = getNextSlot(time);
+
+                        if (next && schedule[next].types[0] === 'Open') {
+
+                            schedule[time].patients.push(patientLabel);
+
+                            schedule[next] = {
+
+                                ...schedule[next],
+
+                                types: [`${type} (cont)`],
+
+                                patients: [patientLabel]
+
+                            };
+
+                            patientAssignments[patientLabel] = type === 'Proc' ? 'Proc' : 'NP';
+
+                            patientCounter++;
+
+                        } else {
+
+                            filteredBookings.splice(i, 1);
+
+                            schedule[time].types.splice(i + 1, 1);
+
+                            i--;
+
+                        }
+
+                    } else if (type === 'FUP' || type === 'POP') {
+
+                        schedule[time].patients.push(patientLabel);
+
+                        patientAssignments[patientLabel] = type;
+
+                        patientCounter++;
+
+                    }
+
+                    i++;
+
+                }
+
+            });
+
+            // Clean up types for all slots
+
+            timeSlots.forEach(time => {
+
+                schedule[time].types = schedule[time].types.filter(type => type !== 'Open');
+
+                if (schedule[time].types.length === 0) {
+
+                    schedule[time].types = ['Open'];
+
+                    schedule[time].patients = [];
+
+                }
+
+            });
+
+            renderSchedule(patientAssignments);
+
+        }
+
+        function renderSchedule(patientAssignments) {
+
+            const tbody = document.getElementById('scheduleBody');
+
+            tbody.innerHTML = '';
+
+            const visitOptions = `
+<option value="Open">Open</option>
+<option value="FUP">FUP</option>
+<option value="POP">POP</option>
+<option value="NP">NP</option>
+<option value="NP Late-Releasing">NP Late-Releasing</option>
+<option value="Proc">Proc</option>`;
+
+            const numberOptions = `<option value="0">0</option><option value="1">1</option><option value="2">2</option><option value="3">3</option>`;
+
+            timeSlots.forEach(time => {
+
+                const isContinuation = schedule[time].types[0].includes('(cont)');
+
+                const hasNPLateReleasing = schedule[time].types.some(type => type === 'NP Late-Releasing');
+
+                const maxBookings = isContinuation ? schedule[time].maxDoubleBookings + schedule[time].maxOverBookings : 1 + schedule[time].maxDoubleBookings + schedule[time].maxOverBookings;
+
+                let selects = '';
+
+                if (isContinuation) {
+
+                    selects = schedule[time].types[0];
+
+                    for (let index = 0; index < maxBookings; index++) {
+
+                        selects += '<br><select id="select-' + time + '-' + index + '" onchange="updateSchedule()">' + visitOptions + '</select>';
+
+                    }
+
+                } else {
+
+                    for (let index = 0; index < maxBookings; index++) {
+
+                        selects += '<select id="select-' + time + '-' + index + '" onchange="updateSchedule()">' + visitOptions + '</select><br>';
+
+                    }
+
+                }
+
+                const row = document.createElement('tr');
+
+                row.innerHTML = `
+<td>${time}</td>
+<td>${selects}</td>
+<td>${schedule[time].patients.join(', ') || ''}</td>
+<td>
+<div class="checkbox-group">
+<label>Max Double Bookings: <select id="maxDoubleBookings-${time}" onchange="updateSchedule()">${numberOptions}</select></label>
+<label>Max Overbookings: <select id="maxOverBookings-${time}" onchange="updateSchedule()">${numberOptions}</select></label>
+
+                            ${hasNPLateReleasing ? `<label><input type="checkbox" id="releaseNP-${time}" ${schedule[time].releaseNP ? 'checked' : ''} onchange="updateSchedule()"> NP Released</label>` : ''}
+</div>
+</td>
+
+                `;
+
+                tbody.appendChild(row);
+
+                const doubleDropdown = document.getElementById(`maxDoubleBookings-${time}`);
+
+                if (doubleDropdown) doubleDropdown.value = schedule[time].maxDoubleBookings;
+
+                const overDropdown = document.getElementById(`maxOverBookings-${time}`);
+
+                if (overDropdown) overDropdown.value = schedule[time].maxOverBookings;
+
+                if (isContinuation) {
+
+                    for (let index = 0; index < maxBookings; index++) {
+
+                        const dropdown = document.getElementById(`select-${time}-${index}`);
+
+                        if (dropdown) dropdown.value = schedule[time].types[index + 1] || 'Open';
+
+                    }
+
+                } else {
+
+                    for (let index = 0; index < maxBookings; index++) {
+
+                        const dropdown = document.getElementById(`select-${time}-${index}`);
+
+                        if (dropdown) dropdown.value = schedule[time].types[index] || 'Open';
+
+                    }
+
+                }
+
+            });
+
+            // Update summary
+
+            const counts = { FUP: 0, POP: 0, NP: 0, Proc: 0 };
+
+            Object.entries(patientAssignments).forEach(([patient, type]) => {
+
+                if (type === 'FUP') counts.FUP++;
+
+                else if (type === 'POP') counts.POP++;
+
+                else if (type === 'NP' || type === 'NP Late-Releasing') counts.NP++;
+
+                else if (type === 'Proc') counts.Proc++;
+
+            });
+
+            document.getElementById('fupCount').textContent = counts.FUP;
+
+            document.getElementById('popCount').textContent = counts.POP;
+
+            document.getElementById('npCount').textContent = counts.NP;
+
+            document.getElementById('procCount').textContent = counts.Proc;
+
+            document.getElementById('totalCount').textContent = Object.values(counts).reduce((a, b) => a + b, 0);
+
+        }
+
+        function downloadSchedule() {
+
+            const format = document.getElementById('downloadFormat').value;
+
+            const data = [];
+
+            // Prepare data for export
+
+            timeSlots.forEach(time => {
+
+                const slot = schedule[time];
+
+                const row = {
+
+                    Time: time,
+
+                    'Visit Type': slot.types.join(', '),
+
+                    'Patient(s)': slot.patients.join(', ') || 'None',
+
+                    'Max Double Bookings': slot.maxDoubleBookings,
+
+                    'Max Overbookings': slot.maxOverBookings,
+
+                    'NP 14 Released': slot.types.includes('NP Late-Releasing') ? (slot.releaseNP ? 'Yes' : 'No') : 'N/A'
+
+                };
+
+                data.push(row);
+
+            });
+
+            if (format === 'json') {
+
+                const jsonData = { schedule };
+
+                const blob = new Blob([JSON.stringify(jsonData, null, 2)], { type: 'application/json' });
+
+                const url = URL.createObjectURL(blob);
+
+                const a = document.createElement('a');
+
+                a.href = url;
+
+                a.download = 'schedule.json';
+
+                document.body.appendChild(a);
+
+                a.click();
+
+                document.body.removeChild(a);
+
+                URL.revokeObjectURL(url);
+
+            } else if (format === 'excel') {
+
+                const ws = XLSX.utils.json_to_sheet(data);
+
+                const wb = XLSX.utils.book_new();
+
+                XLSX.utils.book_append_sheet(wb, ws, 'Schedule');
+
+                XLSX.writeFile(wb, 'schedule.xlsx');
+
+            } else if (format === 'pdf') {
+
+                const { jsPDF } = window.jspdf;
+
+                const doc = new jsPDF();
+
+                doc.setFontSize(12);
+
+                doc.text('Provider Schedule (9:00 AM - 5:00 PM)', 10, 10);
+
+                let y = 20;
+
+                data.forEach(row => {
+
+                    doc.text(`Time: ${row.Time}`, 10, y);
+
+                    doc.text(`Visit Type: ${row['Visit Type']}`, 10, y + 5);
+
+                    doc.text(`Patient(s): ${row['Patient(s)']}`, 10, y + 10);
+
+                    doc.text(`Max Double Bookings: ${row['Max Double Bookings']}`, 10, y + 15);
+
+                    doc.text(`Max Overbookings: ${row['Max Overbookings']}`, 10, y + 20);
+
+                    doc.text(`NP 14 Released: ${row['NP 14 Released']}`, 10, y + 25);
+
+                    y += 35;
+
+                    if (y > 270) {
+
+                        doc.addPage();
+
+                        y = 10;
+
+                    }
+
+                });
+
+                doc.save('schedule.pdf');
+
+            }
+
+        }
+
+        window.onload = initializeSchedule;
+</script>
+</body>
+</html>
+ 
